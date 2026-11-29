@@ -5,7 +5,16 @@ from typing import Annotated, Any, Literal
 from unittest.mock import MagicMock
 
 import pytest
-from pydantic import AfterValidator, BaseModel, BeforeValidator, Field, PositiveInt, ValidationError
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    Field,
+    PositiveInt,
+    RootModel,
+    ValidationError,
+)
+from typing_extensions import TypeAliasType
 
 from livekit.agents import Agent
 from livekit.agents.llm import (
@@ -18,7 +27,7 @@ from livekit.agents.llm import (
     Toolset,
     function_tool,
 )
-from livekit.agents.llm._strict import to_strict_json_schema
+from livekit.agents.llm._strict import _ensure_strict_json_schema, to_strict_json_schema
 from livekit.agents.llm.utils import (
     _json_schema_allows_null,
     build_legacy_openai_schema,
@@ -881,6 +890,98 @@ class TestStrictJsonSchema:
         status = schema["properties"]["status"]
         assert None not in status["enum"], f"enum should not contain None: {status}"
         assert "null" not in status.get("type", []), f"type should not contain 'null': {status}"
+
+    def test_nullable_defs_entry_simplified_without_duplicate_nulls(self):
+        nullable_choice = TypeAliasType("_NullableChoice", Literal["yes", "no"] | None)
+
+        @function_tool
+        async def record_choices(
+            primary: nullable_choice,
+            backup: nullable_choice,
+        ) -> str:
+            """Record choices.
+
+            Args:
+                primary: Primary choice.
+                backup: Backup choice.
+            """
+            return f"{primary}:{backup}"
+
+        params = build_strict_openai_schema(record_choices)["function"]["parameters"]
+        def_schema = params["$defs"]["_NullableChoice"]
+        assert "anyOf" not in def_schema
+        assert def_schema["type"] == ["string", "null"]
+        assert def_schema["enum"] == ["yes", "no", None]
+        for field in ("primary", "backup"):
+            prop = params["properties"][field]
+            assert "anyOf" not in prop
+            assert prop["type"] == ["string", "null"]
+            assert prop["enum"] == ["yes", "no", None]
+
+    def test_nullable_root_model_in_defs_and_definitions_simplified(self):
+        class _MaybeNote(RootModel[str | None]):
+            pass
+
+        class _NotesModel(BaseModel):
+            first: _MaybeNote
+            second: _MaybeNote = Field(description="Second note")
+
+        schema = to_strict_json_schema(_NotesModel)
+        assert schema["$defs"]["_MaybeNote"] == {"type": ["string", "null"]}
+        assert schema["properties"]["second"] == {
+            "description": "Second note",
+            "type": ["string", "null"],
+        }
+
+        legacy_defs: dict[str, Any] = {
+            "definitions": {
+                "MultiOrNull": {
+                    "anyOf": [{"type": ["string", "integer"]}, {"type": "null"}],
+                }
+            },
+            "type": "object",
+            "properties": {"val": {"$ref": "#/definitions/MultiOrNull"}},
+        }
+        strict_legacy = _ensure_strict_json_schema(
+            legacy_defs, path=(), root=legacy_defs, null_sentinel_for_defaults=False
+        )
+        assert strict_legacy["definitions"]["MultiOrNull"] == {
+            "type": ["string", "integer", "null"]
+        }
+
+    def test_tuple_prefix_items_converted_to_strict_schema(self):
+        class _Cat(BaseModel):
+            kind: Literal["cat"] = "cat"
+            lives: int = 9
+
+        class _Dog(BaseModel):
+            kind: Literal["dog"] = "dog"
+            barks: bool = True
+
+        pet_union = Annotated[_Cat | _Dog, Field(discriminator="kind")]
+
+        @function_tool
+        async def pair_pets(pair: tuple[pet_union, Literal["indoor", "outdoor"] | None]) -> str:
+            """Pair a pet with a habitat."""
+            return f"{pair[0].kind}:{pair[1]}"
+
+        params = build_strict_openai_schema(pair_pets)["function"]["parameters"]
+        first_slot, second_slot = params["properties"]["pair"]["prefixItems"]
+        assert "oneOf" not in first_slot
+        assert "discriminator" not in first_slot
+        assert len(first_slot["anyOf"]) == 2
+        assert second_slot == {
+            "type": ["string", "null"],
+            "enum": ["indoor", "outdoor", None],
+        }
+        args, kwargs = prepare_function_arguments(
+            fnc=pair_pets,
+            json_arguments='{"pair": [{"kind": "cat", "lives": null}, null]}',
+        )
+        bound = (*args, *kwargs.values())[0]
+        assert isinstance(bound[0], _Cat)
+        assert bound[0].lives == 9
+        assert bound[1] is None
 
 
 class _SentinelChildModel(BaseModel):
