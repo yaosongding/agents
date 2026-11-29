@@ -108,20 +108,6 @@ def _ensure_strict_json_schema(
             null_sentinel_for_defaults=null_sentinel_for_defaults,
         )
 
-    prefix_items = json_schema.get("prefixItems")
-    if is_list(prefix_items):
-        json_schema["prefixItems"] = [
-            _ensure_strict_json_schema(
-                entry,
-                path=(*path, "prefixItems", str(i)),
-                root=root,
-                null_sentinel_for_defaults=null_sentinel_for_defaults,
-            )
-            if is_dict(entry)
-            else entry
-            for i, entry in enumerate(prefix_items)
-        ]
-
     # unions (anyOf / oneOf)
     # Strip empty schema objects ({}) — they are JSON Schema's identity element
     # for anyOf (match anything) and cause OpenAI strict mode to reject the schema.

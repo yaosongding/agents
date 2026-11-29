@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import Literal
 
 import pytest
 from jsonschema import Draft202012Validator, ValidationError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError as PydanticValidationError
 from typing_extensions import TypeAliasType
 
 from livekit.agents.llm.utils import (
@@ -126,25 +126,14 @@ def test_nullable_literal_response_schema_accepts_null_and_the_literals(
         validator.validate({"value": "invalid"})
 
 
-def test_nullable_type_alias_and_tuple_prefix_items_response_schema() -> None:
+def test_nullable_type_alias_response_schema() -> None:
     choice_alias = TypeAliasType("_ChoiceAlias", Literal["accept", "reject"] | None)
 
-    class _Left(BaseModel):
-        kind: Literal["left"]
-        score: int = 1
-
-    class _Right(BaseModel):
-        kind: Literal["right"]
-        label: str = "ok"
-
-    branch = Annotated[_Left | _Right, Field(discriminator="kind")]
-
-    class _TupleAndAliasResponse(BaseModel):
+    class _AliasResponse(BaseModel):
         verdict: choice_alias
         described_verdict: choice_alias = Field(description="Explained verdict")
-        pair: tuple[branch, Literal["low", "high"] | None]
 
-    wire_schema = to_openai_response_format(_TupleAndAliasResponse)["json_schema"]["schema"]
+    wire_schema = to_openai_response_format(_AliasResponse)["json_schema"]["schema"]
     assert wire_schema["$defs"]["_ChoiceAlias"] == {
         "type": ["string", "null"],
         "enum": ["accept", "reject", None],
@@ -154,16 +143,21 @@ def test_nullable_type_alias_and_tuple_prefix_items_response_schema() -> None:
         "type": ["string", "null"],
         "enum": ["accept", "reject", None],
     }
-    first_slot, second_slot = wire_schema["properties"]["pair"]["prefixItems"]
-    assert "oneOf" not in first_slot
-    assert "discriminator" not in first_slot
-    assert second_slot == {"type": ["string", "null"], "enum": ["low", "high", None]}
 
     validator = Draft202012Validator(wire_schema)
-    valid_payload = {
-        "verdict": None,
-        "described_verdict": "accept",
-        "pair": [{"kind": "left", "score": 3}, None],
-    }
-    _TupleAndAliasResponse.model_validate(valid_payload)
-    validator.validate(valid_payload)
+    for valid_payload in (
+        {"verdict": None, "described_verdict": None},
+        {"verdict": "accept", "described_verdict": "reject"},
+        {"verdict": None, "described_verdict": "accept"},
+    ):
+        _AliasResponse.model_validate(valid_payload)
+        validator.validate(valid_payload)
+
+    for invalid_payload in (
+        {"verdict": "invalid", "described_verdict": "accept"},
+        {"verdict": None, "described_verdict": "invalid"},
+    ):
+        with pytest.raises(PydanticValidationError):
+            _AliasResponse.model_validate(invalid_payload)
+        with pytest.raises(ValidationError):
+            validator.validate(invalid_payload)

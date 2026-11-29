@@ -918,6 +918,29 @@ class TestStrictJsonSchema:
             assert prop["type"] == ["string", "null"]
             assert prop["enum"] == ["yes", "no", None]
 
+        assert prepare_function_arguments(
+            fnc=record_choices,
+            json_arguments='{"primary": null, "backup": null}',
+        ) == ((None, None), {})
+        assert prepare_function_arguments(
+            fnc=record_choices,
+            json_arguments='{"primary": "yes", "backup": "no"}',
+        ) == (("yes", "no"), {})
+        assert prepare_function_arguments(
+            fnc=record_choices,
+            json_arguments='{"primary": "yes", "backup": null}',
+        ) == (("yes", None), {})
+        with pytest.raises(ToolError, match="validation error"):
+            prepare_function_arguments(
+                fnc=record_choices,
+                json_arguments='{"primary": "maybe", "backup": null}',
+            )
+        with pytest.raises(ToolError, match="validation error"):
+            prepare_function_arguments(
+                fnc=record_choices,
+                json_arguments='{"primary": "yes", "backup": "invalid"}',
+            )
+
     def test_nullable_root_model_in_defs_and_definitions_simplified(self):
         class _MaybeNote(RootModel[str | None]):
             pass
@@ -948,40 +971,6 @@ class TestStrictJsonSchema:
         assert strict_legacy["definitions"]["MultiOrNull"] == {
             "type": ["string", "integer", "null"]
         }
-
-    def test_tuple_prefix_items_converted_to_strict_schema(self):
-        class _Cat(BaseModel):
-            kind: Literal["cat"] = "cat"
-            lives: int = 9
-
-        class _Dog(BaseModel):
-            kind: Literal["dog"] = "dog"
-            barks: bool = True
-
-        pet_union = Annotated[_Cat | _Dog, Field(discriminator="kind")]
-
-        @function_tool
-        async def pair_pets(pair: tuple[pet_union, Literal["indoor", "outdoor"] | None]) -> str:
-            """Pair a pet with a habitat."""
-            return f"{pair[0].kind}:{pair[1]}"
-
-        params = build_strict_openai_schema(pair_pets)["function"]["parameters"]
-        first_slot, second_slot = params["properties"]["pair"]["prefixItems"]
-        assert "oneOf" not in first_slot
-        assert "discriminator" not in first_slot
-        assert len(first_slot["anyOf"]) == 2
-        assert second_slot == {
-            "type": ["string", "null"],
-            "enum": ["indoor", "outdoor", None],
-        }
-        args, kwargs = prepare_function_arguments(
-            fnc=pair_pets,
-            json_arguments='{"pair": [{"kind": "cat", "lives": null}, null]}',
-        )
-        bound = (*args, *kwargs.values())[0]
-        assert isinstance(bound[0], _Cat)
-        assert bound[0].lives == 9
-        assert bound[1] is None
 
 
 class _SentinelChildModel(BaseModel):
