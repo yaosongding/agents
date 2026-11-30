@@ -1332,8 +1332,17 @@ class RealtimeSession(
                     if wait_reconnect_task in done and isinstance(
                         self._current_generation, _ResponseGeneration
                     ):
-                        await self._current_generation._done_fut
-                        closing = True
+                        active_tasks = [t for t in tasks if t is not wait_reconnect_task]
+                        done_fut = self._current_generation._done_fut
+                        wait_targets: list[asyncio.Future[Any]] = [*active_tasks, done_fut]
+                        wait_done, _ = await asyncio.wait(
+                            wait_targets, return_when=asyncio.FIRST_COMPLETED
+                        )
+                        for task in active_tasks:
+                            if task in wait_done:
+                                task.result()
+                        if done_fut in wait_done:
+                            closing = True
                     break
 
                 self._recycle_requested.clear()
