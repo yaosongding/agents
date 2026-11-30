@@ -41,6 +41,7 @@ from ._utils import (
     HEADER_INFERENCE_PROVIDER,
     InferenceClass,
     _resolve_provider,
+    _terminal_denial,
     access_token_available,
     create_access_token,
     create_client_access_token,
@@ -761,14 +762,17 @@ class LLMStream(llm.LLMStream):
             # timeout waiting on the stream body arrives as the raw httpx exception.
             raise APITimeoutError(retryable=retryable) from e
         except openai.APIStatusError as e:
+            is_retryable = retryable
             if e.status_code == 429:
                 self._log_rate_limited(e)
+                if _terminal_denial(e.response.headers):
+                    is_retryable = False
             raise APIStatusError(
                 e.message,
                 status_code=e.status_code,
                 request_id=e.request_id,
                 body=e.body,
-                retryable=retryable,
+                retryable=is_retryable,
             ) from None
         except Exception as e:
             raise APIConnectionError(retryable=retryable) from e

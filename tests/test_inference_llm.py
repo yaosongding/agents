@@ -19,7 +19,14 @@ from openai.types.chat.chat_completion_chunk import (
 )
 
 import livekit.agents.inference.llm as inference_llm
-from livekit.agents import APIConnectionError, APIConnectOptions, APITimeoutError, inference, llm
+from livekit.agents import (
+    APIConnectionError,
+    APIConnectOptions,
+    APIStatusError,
+    APITimeoutError,
+    inference,
+    llm,
+)
 from livekit.agents.inference._utils import HEADER_SESSION_ID
 from livekit.agents.inference.llm import LLMStream
 from livekit.agents.llm.utils import ThinkingTokenFilter
@@ -560,3 +567,51 @@ async def test_token_counts_survive_a_response_that_generates_nothing() -> None:
     assert metrics[0].ttft == -1
     assert metrics[0].completion_tokens == 7
     assert metrics[0].total_tokens == 18
+
+
+async def test_terminal_quota_denial_is_not_retried() -> None:
+    attempts: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(request)
+        return httpx.Response(
+            429,
+            headers={"content-type": "application/json", "x-should-retry": "False"},
+            json={"error": "credit quota exhausted", "category": "MaxGatewayCredits"},
+        )
+
+    model = _llm()
+    await model._client.close()
+    model._client = _client(handler)
+    try:
+        with pytest.raises(APIStatusError) as exc_info:
+            await _drain(model, max_retry=1)
+    finally:
+        await model.aclose()
+
+    assert exc_info.value.status_code == 429
+    assert exc_info.value.retryable is False
+    assert len(attempts) == 1
+
+
+async def test_quota_denial_without_should_retry_is_retryable() -> None:
+    attempts: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(request)
+        return httpx.Response(
+            429,
+            headers={"content-type": "application/json"},
+            json={"error": "rate limited", "category": "MaxConcurrentGatewayLLMRpm"},
+        )
+
+    model = _llm()
+    await model._client.close()
+    model._client = _client(handler)
+    try:
+        with pytest.raises(APIConnectionError, match="after 2 attempts"):
+            await _drain(model, max_retry=1)
+    finally:
+        await model.aclose()
+
+    assert len(attempts) == 2
