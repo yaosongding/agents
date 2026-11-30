@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import gc
 import logging
 from array import array
@@ -995,11 +996,15 @@ _INCOMPLETE = {"type": "incomplete", "reason": "max_output_tokens"}
 
 
 async def _start_failing_response_server(
-    outcomes: list[tuple[str, dict]], *, delay: float = 0.0
+    outcomes: list[tuple[str, dict]],
+    *,
+    delay: float = 0.0,
+    drop_first_after_delay: bool = False,
 ) -> tuple[Any, list[Any]]:
     """A realtime server that ends each response with the next status of `outcomes`.
 
     With `delay`, it waits that long between response.created and response.done.
+    With `drop_first_after_delay`, the first connection closes mid-response after `delay`.
     """
     from aiohttp import WSMsgType, web
     from aiohttp.test_utils import TestServer
@@ -1009,13 +1014,30 @@ async def _start_failing_response_server(
     async def realtime(request: web.Request) -> web.StreamResponse:
         ws = web.WebSocketResponse()
         await ws.prepare(request)
+        conn_index = len(connections)
         connections.append(ws)
         await ws.send_json({"type": "session.created", "event_id": "ev_session", "session": {}})
         async for msg in ws:
             if msg.type is not WSMsgType.TEXT:
                 continue
             event = msg.json()
-            if event["type"] != "response.create" or not outcomes:
+            if event["type"] != "response.create":
+                continue
+            if drop_first_after_delay and conn_index == 0:
+                response = {
+                    "id": "resp_dropped",
+                    "object": "realtime.response",
+                    "status": "in_progress",
+                    "output": [],
+                    "metadata": event["response"].get("metadata"),
+                }
+                await ws.send_json(
+                    {"type": "response.created", "event_id": "ev_created", "response": response}
+                )
+                await asyncio.sleep(delay)
+                await ws.close()
+                break
+            if not outcomes:
                 continue
             status, details = outcomes.pop(0)
             response = {
@@ -1102,6 +1124,71 @@ async def test_a_response_failing_during_the_reconnect_wait_reconnects() -> None
         assert [error.recoverable for error in errors] == [True]
     finally:
         await session.aclose()
+        await model.aclose()
+        await server.close()
+
+
+async def test_socket_closing_during_reconnect_wait_still_reconnects() -> None:
+    # max_session_duration expires mid-reply and the socket closes before response.done;
+    # _run_ws must notice _recv_task ending instead of waiting forever on _done_fut
+    max_session_duration = 0.05
+    server, connections = await _start_failing_response_server(
+        [], delay=max_session_duration * 2, drop_first_after_delay=True
+    )
+    model = _server_model(server, max_session_duration=max_session_duration)
+    session = model.session()
+    errors: list[llm.RealtimeModelError] = []
+    reconnected: list[Any] = []
+    session.on("error", errors.append)
+    session.on("session_reconnected", reconnected.append)
+    try:
+        await asyncio.wait_for(session.generate_reply(), 5)
+        for _ in range(150):
+            if reconnected or session._main_atask.done():
+                break
+            await asyncio.sleep(0.01)
+        assert not session._main_atask.done()
+        assert len(reconnected) == 1
+        assert len(connections) == 2
+        assert [error.recoverable for error in errors] == [True]
+    finally:
+        await session.aclose()
+        await model.aclose()
+        await server.close()
+
+
+async def test_fatal_response_during_reconnect_wait_stops_reconnecting() -> None:
+    # a fatal response.done arriving during the max_session_duration wait must end the
+    # session rather than triggering a reconnect
+    max_session_duration = 0.05
+    fatal_details = {
+        "type": "failed",
+        "error": {"type": "insufficient_quota", "code": "insufficient_quota"},
+    }
+    server, connections = await _start_failing_response_server(
+        [("failed", fatal_details)], delay=max_session_duration * 2
+    )
+    model = _server_model(server, max_session_duration=max_session_duration)
+    session = model.session()
+    errors: list[llm.RealtimeModelError] = []
+    reconnected: list[Any] = []
+    session.on("error", errors.append)
+    session.on("session_reconnected", reconnected.append)
+    try:
+        await asyncio.wait_for(session.generate_reply(), 5)
+        for _ in range(150):
+            if session._main_atask.done():
+                break
+            await asyncio.sleep(0.01)
+        assert session._main_atask.done()
+        exc = session._main_atask.exception()
+        assert isinstance(exc, APIError) and exc.retryable is False
+        assert len(connections) == 1
+        assert reconnected == []
+        assert [error.recoverable for error in errors] == [False]
+    finally:
+        with contextlib.suppress(APIError):
+            await session.aclose()
         await model.aclose()
         await server.close()
 
